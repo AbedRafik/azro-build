@@ -210,16 +210,19 @@ fn a_bool_is_its_own_condition_and_an_int_takes_one_truthy() {
     assert_eq!(truthy_operands(&module, "module"), vec![Type::Int]);
 }
 
-/// A built string is a box typed `dynamic`: no condition, refused by name
-/// (the answer of a `str` typed `dynamic` stays).
+/// A built string is a box typed `dynamic`: its condition is `dyn.truthy`,
+/// decided by R15 at run time (AZ-0360), where the base refused it by name.
 #[test]
-fn a_built_string_is_no_condition_by_name() {
-    refused_at(
-        "? not \"\" + \"a\"\n",
-        1,
-        7,
-        "a condition that is a boxed value",
+fn a_built_string_is_a_condition_through_dyn_truthy() {
+    let module = module("? not \"\" + \"a\"\n");
+    assert_eq!(
+        ops(&module, "module")
+            .iter()
+            .filter(|op| matches!(**op, Op::DynTruthy { .. }))
+            .count(),
+        1
     );
+    assert!(truthy_operands(&module, "module").is_empty());
 }
 
 /// A `float` is no condition, refused by name: no recording decides it.
@@ -251,14 +254,17 @@ fn an_interpolation_without_parts_is_a_str_condition() {
 }
 
 /// An interpolation with a part (`$"a $n"`) builds a string typed `dynamic`:
-/// no condition, refused by name as a built string is. (Without a part it is
-/// a `str` literal, a condition; braces without `$` are plain text.)
+/// its condition is `dyn.truthy`, decided by R15 at run time (AZ-0360).
+/// (Without a part it is a `str` literal, a condition; braces without `$`
+/// are plain text.)
 #[test]
-fn an_interpolation_with_a_part_is_no_condition_by_name() {
-    refused_at(
-        "fn f(n)\n    if $\"a $n\"\n        ? 1\nf(1)\n",
-        2,
-        8,
-        "a condition that is a boxed value",
+fn an_interpolation_with_a_part_is_a_condition_through_dyn_truthy() {
+    let module = module("fn f(n)\n    if $\"a $n\"\n        ? 1\nf(1)\n");
+    assert_eq!(
+        ops(&module, "f")
+            .iter()
+            .filter(|op| matches!(**op, Op::DynTruthy { .. }))
+            .count(),
+        1
     );
 }

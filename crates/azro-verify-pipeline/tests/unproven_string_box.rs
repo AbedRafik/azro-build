@@ -1010,7 +1010,9 @@ fn a_call_result_through_a_merge_or_a_loop_parameter_stays_with_the_verifier() {
                 s = \"a\" + \"b\"\nn = 0\nwhile n < 2:\n    n = n + 1\n    if n > 1:\n        s = f(n)\n    \
                 else:\n        s = s + \"c\"\n? s == \"ab\"\n";
     let module = admitted(call);
-    verify_module(&module.module).expect_err("the verifier refuses the loop value");
+    // Since AZ-0359 the comparison after the loop takes a string kind test
+    // on its parameter, so the verifier admits it.
+    verify_module(&module.module).expect("the verifier admits the loop comparison");
     assert!(!concatenates_a_box_defined_by(&module, is_list_get));
 
     let merged = "fn f(n):\n    if n:\n        return 1\n    return \"x\"\nfn g(s: str):\n    ? s\n\
@@ -1034,12 +1036,17 @@ fn a_call_result_through_a_merge_or_a_loop_parameter_stays_with_the_verifier() {
         "the `+` inside the loop takes the dynamic form: {:?}",
         module.module
     );
-    let report = verify_module(&module.module).expect_err("the verifier refuses the comparison");
+    verify_module(&module.module)
+        .expect("the verifier admits the comparison through its kind test");
     assert!(
-        report
-            .to_string()
-            .contains("must be a string box on every edge"),
-        "{report}"
+        module
+            .module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instrs)
+            .any(|instruction| matches!(instruction.op, Op::KindTest { .. })),
+        "a string kind test on the comparison after the loop"
     );
 }
 

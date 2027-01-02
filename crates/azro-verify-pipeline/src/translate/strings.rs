@@ -53,7 +53,7 @@ const EMPTY_SEPARATOR: &str = "`split` of a string with an empty separator: the 
 impl Builder<'_> {
     /// The operand of the string forms as a box: a `str` value boxed there,
     /// a built string as it is.
-    fn string_box(&mut self, string: &ValueId, span: Span) -> ValueId {
+    pub(super) fn string_box(&mut self, string: &ValueId, span: Span) -> ValueId {
         if self.type_of(string) == Type::Str {
             self.boxed_as(string, Type::Dynamic, span)
         } else {
@@ -176,13 +176,26 @@ impl Builder<'_> {
         let result = self.compute_typed(
             "t",
             Op::StrRepeat {
-                string,
+                string: string.clone(),
                 count: count.clone(),
             },
             Type::Dynamic,
             span,
         );
         self.built_strings.insert(result.clone());
+        // A box the function may not prove a string box: decided when the
+        // function is built (AZ-0359), the dynamic arithmetic then.
+        if self.is_box(&string) {
+            self.note_string_service(
+                result.clone(),
+                super::string_paths::ServiceForm::Repeat {
+                    string: string.clone(),
+                    count: count.clone(),
+                    count_is_lhs,
+                },
+                span,
+            );
+        }
         Ok(result)
     }
 

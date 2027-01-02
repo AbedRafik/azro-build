@@ -2597,27 +2597,28 @@ fn len_and_the_index_of_a_str_captured_by_a_lambda_run_natively() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
-/// AZ-0200: a `dynamic` that is a list on one path is refused by name with
-/// the cause, and nothing is compiled.
+/// AZ-0200, AZ-0359: a `dynamic` that is a list on one path takes a string
+/// kind test on the merge, `str.len` on the string arm and `list.len` on the
+/// other arm; before AZ-0359 the translation refused it by name.
 #[test]
-fn a_len_of_a_mixed_join_is_refused_by_name_before_anything_compiles() {
-    let error = compile_source(
+fn a_len_of_a_mixed_join_lowers_to_a_kind_test_with_both_services() {
+    let options = source::options("mixed_join_len");
+    let compiled = compile_source(
         "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? len(x)\nf(1)\n",
         "mixed_join_len",
-        &source::options("mixed_join_len"),
+        &options,
     )
-    .expect_err("the program is refused by the translation");
-    let azro_codegen::SourceError::Translate(diagnostics) = &error else {
-        panic!("refused by another stage: {error}");
-    };
+    .expect("since AZ-0359 the program compiles: the kind test decides at run time");
+    let text = &compiled.ir_before;
     assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains(
-                "a `len` of `x`, whose value the compiler cannot prove a string on every path"
-            )),
-        "{diagnostics:?}"
+        text.contains("call i32 @azro_str_len("),
+        "the string arm: {text}"
     );
+    assert!(
+        text.contains("call i32 @azro_list_len("),
+        "the other arm: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
 /// A function annotated `-> str` returns an interpolation: the string box
@@ -2888,33 +2889,25 @@ chosen(0)
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
-/// AZ-0213: a built string (a concatenation, an interpolation with a part)
-/// and a `float` stay refused by name as a condition, and nothing is
-/// compiled.
+/// AZ-0213: a `float` stays refused by name as a condition, and nothing is
+/// compiled. A built string is a condition since AZ-0360, decided by R15
+/// (`dynamic_unop_truthy.rs`).
 #[test]
-fn a_built_string_and_a_float_stay_refused_as_a_condition() {
-    for (source, head) in [
-        ("? not \"\" + \"a\"\n", "a condition that is a boxed value"),
-        (
-            "fn f(n)\n    if $\"a $n\"\n        ? 1\nf(1)\n",
-            "a condition that is a boxed value",
-        ),
-        ("? not 1.0\n", "a condition that is a `float`"),
-    ] {
-        let error = compile_source(
-            source,
-            "str_condition_refused",
-            &source::options("str_condition_refused"),
-        )
-        .expect_err("the program is refused by the translation");
-        let azro_codegen::SourceError::Translate(diagnostics) = &error else {
-            panic!("refused by another stage: {error}");
-        };
-        assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.message.starts_with(head)),
-            "{diagnostics:?}"
-        );
-    }
+fn a_float_stays_refused_as_a_condition() {
+    let source = "? not 1.0\n";
+    let error = compile_source(
+        source,
+        "str_condition_refused",
+        &source::options("str_condition_refused"),
+    )
+    .expect_err("the program is refused by the translation");
+    let azro_codegen::SourceError::Translate(diagnostics) = &error else {
+        panic!("refused by another stage: {error}");
+    };
+    assert!(
+        diagnostics.iter().any(|diagnostic| diagnostic
+            .message
+            .starts_with("a condition that is a `float`")),
+        "{diagnostics:?}"
+    );
 }

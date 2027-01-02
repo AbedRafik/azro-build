@@ -381,21 +381,27 @@ fn a_merge_whose_string_parameter_is_not_the_first_compares() {
 
 /// The gate of the verifier decides on the module: a loop whose body assigns
 /// to the local it carries a value no analysis proves a string is translated,
-/// and the verifier refuses the comparison after the loop on its parameter,
-/// naming the rule of every edge.
+/// and since AZ-0359 the comparison after the loop takes a string kind test
+/// on its parameter, the row on the string arm and `raise.type` on the other
+/// arm; the verifier admits it. Before the slice the verifier refused it.
 #[test]
-fn a_loop_that_carries_a_value_of_another_kind_is_refused_by_the_verifier() {
+fn a_loop_that_carries_a_value_of_another_kind_compares_through_a_kind_test() {
     let source = "fn f(n):\n    if n:\n        return 1\n    return \"x\"\n\
                   s = \"a\" + \"b\"\nn = 0\nwhile n < 2:\n    n = n + 1\n    if n > 1:\n        s = f(n)\n    else:\n        s = s + \"c\"\n\
                   ? s == \"ab\"\n";
     let ast = azro_parser::parse(source).expect("the source parses");
     let module = translate_module(&ast, "program", source).expect("the source translates");
-    let report = verify_module(&module).expect_err("the verifier refuses the comparison");
+    verify_module(&module).expect("the verifier admits the dynamic comparison");
+    let tests = module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instrs)
+        .filter(|instruction| matches!(instruction.op, azro_ir::Op::KindTest { .. }))
+        .count();
     assert!(
-        report.to_string().contains(
-            "a dynamic operand of a comparison of strings must be a string box on every edge"
-        ),
-        "{report}"
+        tests >= 2,
+        "a string kind test of two comparisons: {module:?}"
     );
 }
 

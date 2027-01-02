@@ -556,6 +556,13 @@ impl<'a> Builder<'a> {
                 && self.is_proven_string(&lhs)
                 && self.is_proven_string(&rhs)
             {
+                // The side of the box the function may not prove, read before
+                // the proved operand takes its box.
+                let unproved = if self.type_of(&lhs) != Type::Str {
+                    super::string_paths::Unproved::Left
+                } else {
+                    super::string_paths::Unproved::Right
+                };
                 let lhs = if self.type_of(&lhs) == Type::Str {
                     self.boxed_as(&lhs, Type::Dynamic, span)
                 } else {
@@ -566,7 +573,32 @@ impl<'a> Builder<'a> {
                 } else {
                     rhs
                 };
-                return Ok(self.compute("t", Op::Binary { op: row, lhs, rhs }, span));
+                let result = self.compute(
+                    "t",
+                    Op::Binary {
+                        op: row,
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                    },
+                    span,
+                );
+                // AZ-0359: a box the function may not prove a string box (a
+                // merged value the translation marks built because one arm
+                // is a string) takes a kind test once the function is built;
+                // the other arm is `raise.type`.
+                if !self.explicit {
+                    self.note_string_service(
+                        result.clone(),
+                        super::string_paths::ServiceForm::Compare {
+                            code: super::string_paths::comparison_code(op),
+                            lhs,
+                            rhs,
+                            unproved,
+                        },
+                        span,
+                    );
+                }
+                return Ok(result);
             }
             // AZ-0140, the contract of a built string across a function
             // boundary: a string the translation knows beside a `dynamic`
@@ -584,6 +616,11 @@ impl<'a> Builder<'a> {
                 && (matches!(op, BinOp::Add) || string_comparison(op).is_some())
             {
                 let other = if beside(&lhs, &rhs) { &rhs } else { &lhs };
+                let unproved = if beside(&lhs, &rhs) {
+                    super::string_paths::Unproved::Right
+                } else {
+                    super::string_paths::Unproved::Left
+                };
                 let kind = if self.lists.contains(other) {
                     Some("a list")
                 } else if self.dicts.contains(other) {
@@ -613,15 +650,32 @@ impl<'a> Builder<'a> {
                 } else {
                     rhs
                 };
-                return Ok(self.compute(
+                // AZ-0359: the box beside the string takes a kind test once
+                // the function is built, unless it proves it a string box;
+                // the other arm is `raise.type` with the operands as written.
+                let row = string_comparison(op).expect("a comparison of strings");
+                let result = self.compute(
                     "t",
                     Op::Binary {
-                        op: string_comparison(op).expect("a comparison of strings"),
-                        lhs,
-                        rhs,
+                        op: row,
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
                     },
                     span,
-                ));
+                );
+                if !self.explicit {
+                    self.note_string_service(
+                        result.clone(),
+                        super::string_paths::ServiceForm::Compare {
+                            code: super::string_paths::comparison_code(op),
+                            lhs,
+                            rhs,
+                            unproved,
+                        },
+                        span,
+                    );
+                }
+                return Ok(result);
             }
             // AZ-0099, slice 4c: an operand that is a box (an element read from
             // a list) beside a scalar operand is unboxed to the type of that
@@ -1079,6 +1133,23 @@ impl<'a> Builder<'a> {
             } if self.executable() => {
                 let value = self.expr(operand, script)?;
                 let ty = self.type_of(&value);
+                // A box the translation does not prove (AZ-0360): `dyn.unop`
+                // with the code of `~`, decided by R11 at run time, in an
+                // ordinary function alone (the decision (B-77)).
+                if !self.explicit
+                    && matches!(ty, Type::Dynamic | Type::Union(_))
+                    && !self.unknown.contains(&value)
+                {
+                    return Ok(self.compute_typed(
+                        "t",
+                        Op::DynUnop {
+                            op: OperatorCode::BitNot,
+                            operand: value,
+                        },
+                        Type::Dynamic,
+                        span,
+                    ));
+                }
                 if ty != Type::Int && !self.unknown.contains(&value) {
                     return Err(Outside::new(
                         &format!("the operator `~` on {}", describe_type(&ty)),
@@ -1121,6 +1192,23 @@ impl<'a> Builder<'a> {
                 // the Typed IR once the instruction is built (AZ-0163: the
                 // reduced case `-true` of the fuzz target of the front end).
                 let ty = self.type_of(&operand);
+                // A box the translation does not prove (AZ-0360): `dyn.unop`
+                // with the code of `-`, decided by R11 at run time, in an
+                // ordinary function alone (the decision (B-77)).
+                if !self.explicit
+                    && matches!(ty, Type::Dynamic | Type::Union(_))
+                    && !self.unknown.contains(&operand)
+                {
+                    return Ok(self.compute_typed(
+                        "t",
+                        Op::DynUnop {
+                            op: OperatorCode::Neg,
+                            operand,
+                        },
+                        Type::Dynamic,
+                        span,
+                    ));
+                }
                 if !matches!(ty, Type::Int | Type::Float) && !self.unknown.contains(&operand) {
                     return Err(Outside::new(
                         &format!("the unary operator `-` on {}", describe_type(&ty)),

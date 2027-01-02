@@ -831,6 +831,65 @@ mod scenarios {
         });
     }
 
+    /// R15 on the three collections (AZ-0360): a list, a tuple or a dict is
+    /// truthy when it is not empty; the count is read through the handle of
+    /// the box, as R24 and R29 read it. The service roots nothing, and a box
+    /// whose handle names no live collection is the error 7 of the heap.
+    #[test]
+    fn dy_truthy_reads_the_collections_through_their_handles() {
+        in_child_process(
+            "dy_truthy_reads_the_collections_through_their_handles",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                let int = crate::AzroValue {
+                    meta: u64::from(crate::kind::INT),
+                    payload: 1,
+                };
+                // R15 on `value`: the status and the byte it wrote.
+                let truthy = |ctx: &mut AzroThread, value: &crate::AzroValue| {
+                    let mut byte = 0x5a;
+                    // SAFETY: `ctx` is live and owned by this scenario; the box
+                    // is local and `byte` is a byte of this frame.
+                    let status = unsafe { crate::azro_dy_truthy(ctx, value, &mut byte) };
+                    (status, byte)
+                };
+                let one = std::slice::from_ref(&int);
+                for (name, none, some) in [
+                    ("list", list_new(&mut ctx, &[]), list_new(&mut ctx, one)),
+                    ("tuple", tuple_new(&mut ctx, &[]), tuple_new(&mut ctx, one)),
+                    (
+                        "dict",
+                        dict_new(&mut ctx, &[], &[]),
+                        dict_new(&mut ctx, one, one),
+                    ),
+                ] {
+                    assert_eq!(none.0, err::OK, "{name}");
+                    assert_eq!(some.0, err::OK, "{name}");
+                    let (status, byte) = truthy(&mut ctx, &none.1);
+                    assert_eq!(
+                        (status, byte),
+                        (err::OK, 0),
+                        "{name}: an empty collection is falsy"
+                    );
+                    let before = ctx.roots().live_slots();
+                    let (status, byte) = truthy(&mut ctx, &some.1);
+                    assert_eq!(
+                        (status, byte),
+                        (err::OK, 1),
+                        "{name}: a collection of one element is truthy"
+                    );
+                    assert_eq!(ctx.roots().live_slots(), before, "R15 roots nothing");
+                    // A handle released names no live collection: the error 7.
+                    assert_eq!(release(&mut ctx, some.1.payload), err::OK);
+                    let (status, _) = truthy(&mut ctx, &some.1);
+                    assert_eq!(status, err::INTERNAL, "{name}: a stale handle");
+                    assert_eq!(release(&mut ctx, none.1.payload), err::OK);
+                }
+                assert_eq!(ctx.roots().live_slots(), 0);
+            },
+        );
+    }
+
     /// The dynamic concatenation (AZ-0343; D4 of the plan of the dynamic
     /// values): a function called 1,000 times tests the kind byte of its
     /// unproved operand, concatenates through R18 on the string arm and
