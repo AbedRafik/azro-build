@@ -772,6 +772,30 @@ impl<'a> Builder<'a> {
                 value = Some(self.boxed_as(returned, declared, span));
             }
         }
+        // In a method, the annotation `-> int` is a checked contract for a box
+        // (AZ-0366): a `return` of a box the translation does not state the
+        // kind of — the arithmetic of AZ-0354 on two fields the class does not
+        // state to hold an `int` — is refused by name: a box does not cross
+        // the annotation without a kind test. A function of the top level
+        // keeps its rule (a declared `int` is not checked). A value whose type
+        // is open waits for the pass that settles it.
+        if self.int_result
+            && self.method_of.is_some()
+            && let Some(returned) = value.as_ref()
+            && !self.unknown.contains(returned)
+            && self.is_box(returned)
+        {
+            return Err(Outside::new(
+                &format!(
+                    "`return` of {} in `{}`, a function annotated `-> int`: every `return` of the \
+                     function gives an `int`; the annotation is a checked contract, and a box the \
+                     translation does not prove an `int` does not cross it without a kind test",
+                    describe_type(&self.type_of(returned)),
+                    self.function
+                ),
+                span,
+            ));
+        }
         let at = self.lines.position(span.start);
         // A bare name that is a local of the function is returned by its
         // name. A module-level binding is no local of the function: its
