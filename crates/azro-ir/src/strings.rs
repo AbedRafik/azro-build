@@ -91,9 +91,12 @@
 //!    is a string box that carries a handle, on every edge of the `catch`
 //!    block: the box `AZVK_STR` the service R42 builds. It is one as the text
 //!    of a value (`value.text`), the name of a kind, the index, the slice,
-//!    the repetition and the `upper` of a string are; the concatenation and
-//!    the interpolation with it follow, and the release of its handle
-//!    follows the rule of any built value of the function.
+//!    the repetition and the `upper` of a string are, and as the string of a
+//!    code point (`int.chr`) and the hexadecimal of an `int` (`int.hex`) are
+//!    (AZ-0350, the decision (B-60)): each is a box `AZVK_STR` a service of
+//!    the runtime builds. The concatenation and the interpolation with one
+//!    follow, and the release of its handle follows the rule of any built
+//!    value of the function.
 //! 9. The `load.global` of a string slot of the module is a string box that
 //!    may be a built string and carries no handle for the reading function:
 //!    the handle of a built string held in a module-level slot belongs to the
@@ -390,14 +393,19 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         // (AZ-0171) are string boxes that carry a handle;
                         // so is the text a `catch` takes (AZ-0338, the
                         // decision (B-47)): the box `AZVK_STR` the service
-                        // R42 builds on every edge of the catch block.
+                        // R42 builds on every edge of the catch block; so are
+                        // the string of a code point and the hexadecimal of
+                        // an `int` (AZ-0350, the decision (B-60)): the boxes
+                        // R64 and R65 build.
                         Op::ErrTake
                         | Op::ValueText { .. }
                         | Op::TypeName { .. }
                         | Op::StrGet { .. }
                         | Op::StrSlice { .. }
                         | Op::StrRepeat { .. }
-                        | Op::StrUpper { .. } => {
+                        | Op::StrUpper { .. }
+                        | Op::IntChr { .. }
+                        | Op::IntHex { .. } => {
                             changed |= plan.strings.insert(id);
                             changed |= plan.managed.insert(id);
                         }
