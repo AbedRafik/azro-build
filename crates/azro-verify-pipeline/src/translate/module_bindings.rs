@@ -57,7 +57,17 @@ impl ModuleBinding {
     /// the Typed IR decides staying refused on its box as on any box read
     /// from a slot.
     pub fn holds_string(&self) -> bool {
-        self.ty == Type::Str || self.built_string
+        self.ty == Type::Str || self.built_string || self.int_and_str()
+    }
+
+    /// Whether the binding holds an `int` or a `str`, and nothing else
+    /// (AZ-0361; T5): the module body publishes it as the union `int | str`
+    /// ([`Builder::locals`]), a function reads it as a box, and a binary
+    /// operation on that box dispatches on its kind
+    /// ([`Builder::member_dispatch`]).
+    pub fn int_and_str(&self) -> bool {
+        matches!(&self.ty, Type::Union(members)
+            if members.len() == 2 && members.contains(&Type::Int) && members.contains(&Type::Str))
     }
 }
 
@@ -111,6 +121,18 @@ impl<'a> Builder<'a> {
             .or_insert(class.clone());
         if *recorded != class {
             *recorded = None;
+        }
+        // The kinds the binding holds (AZ-0361, T5): the type of each value
+        // bound to the name, a built string being a `str` and any other box
+        // `dynamic`; at most three are kept, enough to tell two from more.
+        let kind = if self.is_proven_string(value) {
+            Type::Str
+        } else {
+            self.type_of(value)
+        };
+        let kinds = self.binding_kinds.entry(name.to_owned()).or_default();
+        if !kinds.contains(&kind) && kinds.len() < 3 {
+            kinds.push(kind);
         }
     }
     /// Why `name` is no value of the function: neither a parameter nor a
@@ -221,6 +243,11 @@ impl<'a> Builder<'a> {
         let slot = module_slot(name);
         self.module_slots.insert(slot.as_str().to_owned());
         let loaded = self.compute_typed("global.", Op::LoadGlobal { slot }, Type::Dynamic, span);
+        // A binding of two kinds (AZ-0361): its box is the operand of the
+        // member dispatch of the binary operations that take it.
+        if binding.int_and_str() {
+            self.union_loads.insert(loaded.clone());
+        }
         match &binding.ty {
             Type::Int | Type::Float | Type::Bool => {
                 return self.compute_typed(
