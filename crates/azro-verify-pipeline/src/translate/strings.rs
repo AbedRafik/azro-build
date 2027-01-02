@@ -38,10 +38,6 @@ use super::{Builder, Outside, Script, describe_type, mem_managed};
 const STEP_NOT_LITERAL: &str = "a slice whose step is not an integer literal: the native path \
                                 decides the walk from a constant step";
 
-/// The five methods of a string value (AZ-0171; the decision (542)), as a
-/// refusal names them.
-const METHODS_TEXT: &str = "`upper`, `split`, `contains`, `find` and `repeat`";
-
 /// The refusal of `split()` without its argument: the interpreter splits on
 /// whitespace, a form outside the native subset.
 const SPLIT_WITHOUT_ARGUMENT: &str = "`split` of a string without an argument, which splits on \
@@ -53,11 +49,6 @@ const SPLIT_WITHOUT_ARGUMENT: &str = "`split` of a string without an argument, w
 const EMPTY_SEPARATOR: &str = "`split` of a string with an empty separator: the empty separator \
                                 gives the list of the characters in the language, which is \
                                 outside the native subset";
-
-/// Whether `name` is one of the five methods of a string value (AZ-0171).
-pub(super) fn is_string_method(name: &str) -> bool {
-    matches!(name, "upper" | "split" | "contains" | "find" | "repeat")
-}
 
 impl Builder<'_> {
     /// The operand of the string forms as a box: a `str` value boxed there,
@@ -238,19 +229,6 @@ impl Builder<'_> {
     /// The name of the kind of `value` as a refusal of a method of a string
     /// writes it: a collection the translation knows, else the type of the
     /// value.
-    fn kind_of(&self, value: &ValueId) -> String {
-        if self.is_list(value) {
-            return "a list".to_owned();
-        }
-        if self.dicts.contains(value) {
-            return "a dict".to_owned();
-        }
-        if self.tuples.contains(value) {
-            return "a tuple".to_owned();
-        }
-        describe_type(&self.type_of(value))
-    }
-
     /// The name of the type of `value` without an article, as the type
     /// errors of the language spell it (`expected str, got int`).
     fn type_name_of(&self, value: &ValueId) -> String {
@@ -339,10 +317,10 @@ impl Builder<'_> {
     /// call, as every form is inside a `mem explicit` function, which creates
     /// a managed object (E-MEM-MANAGED).
     ///
-    /// A receiver of another kind is refused by name when the method is one
-    /// of the five: the text names the method and the five. `Ok(None)` for a
-    /// receiver that may hold an instance, a box of unstated kind or a class:
-    /// the method of its class or of its instance decides there.
+    /// A receiver that is no string, and a method a string does not have,
+    /// answer `Ok(None)`: the call follows the path of the method call on a
+    /// receiver of a known kind (AZ-0353), which boxes the receiver and lets
+    /// R50 raise the error 19 at run time.
     pub(super) fn string_method(
         &mut self,
         receiver: &ValueId,
@@ -353,21 +331,10 @@ impl Builder<'_> {
         script: &mut Script,
     ) -> Result<Option<ValueId>, Outside> {
         if !self.is_string(receiver) {
-            let instance = self.instances.contains_key(receiver)
-                || self.unstated_box(receiver)
-                || self.class_boxes.contains_key(receiver);
-            return if is_string_method(method) && !instance {
-                Err(Outside::new(
-                    &format!(
-                        "the method `{method}` of a string on {}: the native subset answers \
-                         {METHODS_TEXT} on a receiver typed `str` alone",
-                        self.kind_of(receiver)
-                    ),
-                    span,
-                ))
-            } else {
-                Ok(None)
-            };
+            // A receiver of another kind follows the path of the method call
+            // on a receiver of a known kind (AZ-0353, the decision (B-63)):
+            // `instance_call` boxes it and R50 answers at run time.
+            return Ok(None);
         }
         let positional = args.len() == 1 && kwargs.is_empty();
         let arity = |method: &str, takes: &str| {
@@ -470,13 +437,10 @@ impl Builder<'_> {
                     .map(Some)
             }
             "repeat" => Err(arity("repeat", "one")),
-            _ => Err(Outside::new(
-                &format!(
-                    "the method `{method}` of a string: the native subset answers {METHODS_TEXT} \
-                     alone"
-                ),
-                span,
-            )),
+            // A method a string does not have follows the same path
+            // (AZ-0353): `instance.call` on the boxed string, and R50 raises
+            // the error 19 at run time.
+            _ => Ok(None),
         }
     }
 }

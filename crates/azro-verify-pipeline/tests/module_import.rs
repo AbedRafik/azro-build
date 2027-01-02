@@ -425,11 +425,6 @@ fn a_bound_name_as_a_value_is_refused_by_name() {
 fn a_local_that_carries_a_bound_name_hides_the_import() {
     for (source, function_name, message) in [
         (
-            "import math\nmath = 5\n? math.sqrt(16)\n",
-            "module",
-            "a call whose callee is not a name",
-        ),
-        (
             "from math import sqrt\nsqrt = 5\n? sqrt(4)\n",
             "module",
             "a call of `sqrt`, which is a local of the function",
@@ -444,6 +439,17 @@ fn a_local_that_carries_a_bound_name_hides_the_import() {
         assert_eq!(diagnostic.function, function_name, "{source:?}");
         assert_eq!(diagnostic.message, message, "{source:?}");
     }
+}
+
+/// The local hides the import (AZ-0353): `math.sqrt(16)` on a local that
+/// holds an `int` is a call through R50 on the boxed local, never the
+/// function of the module; the error 19 is raised at run time.
+#[test]
+fn a_local_that_hides_the_import_is_the_receiver_of_the_call() {
+    let module = translated("import math\nmath = 5\n? math.sqrt(16)\n").expect("accepted");
+    let text = azro_ir::printer::print_module(&module);
+    assert!(text.contains("= instance.call %t2, \"sqrt\""), "{text}");
+    assert!(!text.contains("dyn.call"), "{text}");
 }
 
 /// An import never re-binds the name of a built-in (AZ-0121; V-2 of

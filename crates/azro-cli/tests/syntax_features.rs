@@ -510,16 +510,17 @@ mod the_class {
             2,
             3,
         );
-        // A method a string does not have is refused by name, with the five
-        // the native entry answers (AZ-0171); `upper` runs natively.
-        refused(
-            "? \"abc\".lower()\n",
-            "the top level of the file",
-            "the method `lower` of a string: the native subset answers `upper`, `split`, \
-         `contains`, `find` and `repeat` alone",
-            1,
-            3,
-        );
+        // A method a string does not have builds and raises the error 19 at
+        // run time (AZ-0353); `upper` runs natively.
+        let (_file, out, err, ok) = run_src("? \"abc\".lower()\n");
+        assert!(!ok, "{err}");
+        assert!(out.is_empty(), "{out}");
+        let expected = if NATIVE {
+            "error: attribute `lower` not found on `str`".to_owned()
+        } else {
+            common::llvm()
+        };
+        assert!(err.contains(&expected), "{err}");
     }
 
     #[test]
