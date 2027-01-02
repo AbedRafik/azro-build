@@ -135,6 +135,43 @@ impl<'a> Builder<'a> {
             let function = self.lambda(params, body, callee.span, script)?;
             return self.call_of_value(&function, "the lambda", args, kwargs, expr.span, script);
         }
+        // A call through the result of a call (AZ-0351; the decision (B-61)):
+        // `g()()`, where `g` returns a function value, is the two-step form
+        // `let h = g()` then `h()` without its binding. The inner call is
+        // translated as the `let` translates its value, and the function
+        // value it gives is called as the binding is
+        // ([`Self::call_of_value`]). A result that is no function value is
+        // refused by name, as a local that holds no function is; an inner
+        // call that is refused names its own cause. The verification keeps
+        // to its fragment.
+        if let ExprKind::Call { callee: called, .. } = &callee.node {
+            if !self.executable() {
+                return Err(Outside::new("a call whose callee is not a name", expr.span));
+            }
+            let function = self.call(callee, script)?;
+            let ty = self.type_of(&function);
+            if ty != Type::Function {
+                let written = match &called.node {
+                    ExprKind::Name(name) => format!("`{name}()`"),
+                    _ => "a call".to_owned(),
+                };
+                return Err(Outside::new(
+                    &format!(
+                        "a call through the result of {written}, which is {}",
+                        describe_type(&ty)
+                    ),
+                    expr.span,
+                ));
+            }
+            return self.call_of_value(
+                &function,
+                "the result of a call",
+                args,
+                kwargs,
+                expr.span,
+                script,
+            );
+        }
         let ExprKind::Name(name) = &callee.node else {
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         };
