@@ -709,6 +709,24 @@ impl<'a> Builder<'a> {
             }
             _ => None,
         };
+        // The function this `return` names (AZ-0357; the decision (B-71)): a
+        // lambda is the function it is lifted into, and a name that resolves
+        // to a function of the file is that function. A call, a parameter, a
+        // local, a value read from a module-level binding or any other
+        // expression names none: a function one of whose `return`s is one of
+        // them keeps `dyn.call` for the calls through its result.
+        let named = match (expr.filter(|_| !printed), &value) {
+            (Some(expr), Some(value)) => match &expr.node {
+                ExprKind::Lambda { .. } => self.function_of.get(value).cloned(),
+                ExprKind::Name(name)
+                    if !self.env.contains_key(name) && self.is_function_of_file(name) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         // The declared result decides (AZ-0208): a value of a nullable type
         // that no test narrowed, or the null, is refused where the result is
         // not nullable; a member scalar of a declared `T?` crosses its `ret`
@@ -747,8 +765,14 @@ impl<'a> Builder<'a> {
             value = self.string_returned(value, span)?;
         }
         match &value {
-            Some(value) if self.unknown.contains(value) => self.returned_unknown = true,
-            Some(value) => self.returned.push(self.type_of(value)),
+            Some(value) if self.unknown.contains(value) => {
+                self.returned_unknown = true;
+                self.returned_functions.push(None);
+            }
+            Some(value) => {
+                self.returned.push(self.type_of(value));
+                self.returned_functions.push(named);
+            }
             None => self.returned_none = true,
         }
         self.record_return();

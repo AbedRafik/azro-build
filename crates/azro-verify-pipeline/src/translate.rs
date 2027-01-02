@@ -859,6 +859,19 @@ fn translate_in(
     let returned_none = builder.returned_none;
     let returned_unknown = builder.returned_unknown;
     let at_return = std::mem::take(&mut builder.at_return);
+    // The function whose value every `return` of a function of the top level
+    // gives (AZ-0357): published to the file as a lambda publishes its
+    // signature, so that a call of the function knows the signature of its
+    // result. A translation that states none removes what a former one
+    // published.
+    if let Some(classes) = classes
+        && builder.is_function_of_file(&def.name)
+    {
+        classes.note_result(
+            &def.name,
+            classes::returned_function(&builder.returned_functions, returned_none, falls_off),
+        );
+    }
     let locals = builder.locals();
     // The strings the module body built (the decision (561)): the names whose
     // value where the body ends is a built string.
@@ -1013,6 +1026,13 @@ struct Builder<'a> {
     /// The type of the value of every `return` with a value, in the order
     /// of the walk.
     returned: Vec<Type>,
+    /// The function the expression of every `return` with a value names, one
+    /// entry per `return` in the order of the walk (AZ-0357): the function a
+    /// lambda is lifted into, or a function of the file a name resolves to;
+    /// `None` for any other expression and for a value whose type is open.
+    /// The function every one names, when they agree, is the signature of
+    /// the result of the function ([`classes::returned_function`]).
+    returned_functions: Vec<Option<String>>,
     /// Whether a `return` without a value was met.
     returned_none: bool,
     dead: bool,
@@ -1285,6 +1305,7 @@ impl<'a> Builder<'a> {
             fresh: 0,
             block_count: 0,
             returned: Vec::new(),
+            returned_functions: Vec::new(),
             returned_none: false,
             dead: false,
             parameters: def.params.iter().map(|param| param.name.clone()).collect(),
