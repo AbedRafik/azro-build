@@ -195,7 +195,8 @@ impl<'a> Builder<'a> {
     }
 
     /// `chr(n)` (AZ-0342): the string of the UTF-8 encoding of the code point
-    /// `n`, `int.chr` (R64), as a new managed string box.
+    /// `n`, `int.chr` (R64), as a new managed string box that is a built
+    /// string for the translation.
     pub(super) fn chr_conversion(
         &mut self,
         args: &[Expr],
@@ -206,7 +207,8 @@ impl<'a> Builder<'a> {
     }
 
     /// `hex(n)` (AZ-0342): `0x` and the lowercase hexadecimal of the magnitude
-    /// of `n`, `int.hex` (R65), as a new managed string box.
+    /// of `n`, `int.hex` (R65), as a new managed string box that is a built
+    /// string for the translation.
     pub(super) fn hex_conversion(
         &mut self,
         args: &[Expr],
@@ -222,6 +224,12 @@ impl<'a> Builder<'a> {
     /// kind at run time; anything else is refused by name. Inside a `mem
     /// explicit` function the call is refused by name: the service builds a
     /// managed string.
+    ///
+    /// The result is a built string (AZ-0350, the decision (B-60)): the
+    /// translation takes it as it takes the text of a value, so `ord`, `len`,
+    /// the concatenation, the interpolation, the comparison and a parameter
+    /// annotated `str` receive it; the string plan of the Typed IR proves it a
+    /// string box that carries a handle (its rule 8).
     fn int_string(
         &mut self,
         args: &[Expr],
@@ -253,7 +261,9 @@ impl<'a> Builder<'a> {
                 ));
             }
         };
-        Ok(self.compute_typed("t", op(operand), Type::Dynamic, span))
+        let result = self.compute_typed("t", op(operand), Type::Dynamic, span);
+        self.built_strings.insert(result.clone());
+        Ok(result)
     }
 
     /// The `str.parse_float` of the box `operand` (R59): the string case of
